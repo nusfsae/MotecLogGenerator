@@ -78,7 +78,7 @@ class MotecLog(object):
         # Channel specs
         data_len = len(log_channel.messages)
         data_type = np.float32 if log_channel.data_type is float else np.int32
-        freq = int(log_channel.avg_frequency())
+        freq = max(1, int(round(log_channel.avg_frequency())))
         shift = 0
         multiplier = 1
         scale = 1

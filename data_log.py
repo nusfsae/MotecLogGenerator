@@ -241,7 +241,9 @@ class Channel(object):
         and the number of messages"""
         if len(self.messages) >= 2:
             dt = self.end() - self.start()
-            return len(self.messages) / dt
+            if dt <= 0:
+                return 0
+            return (len(self.messages) - 1) / dt
         else:
             return 0
 
@@ -256,8 +258,13 @@ class Channel(object):
         if not self.messages:
             return
 
-        # Determine how many messages this channel should have,
-        num_msgs = math.floor(frequency * (end_time - start_time))
+        # Determine how many messages this channel should have. The endpoints
+        # are real samples in the CSV/CAN time base, so include both start and
+        # end when the requested rate lands exactly on the final timestamp.
+        duration = end_time - start_time
+        if duration < 0:
+            return
+        num_msgs = math.floor(frequency * duration + 1e-9) + 1
         dt_step = 1.0 / frequency
 
         # Create a new message at each time new time point based on the frequency. As we step
