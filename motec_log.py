@@ -2,7 +2,6 @@ import datetime
 import os
 import numpy as np
 import struct
-from data_log import DataLog, Message, Channel
 from ldparser.ldparser import ldVehicle, ldVenue, ldEvent, ldHead, ldChan, ldData, \
     write_ldx_beacons
 
@@ -66,18 +65,12 @@ class MotecLog(object):
 
         log_channel: data_log.Channel
         """
-        # Determine our file pointers
-        if self.ld_channels:
-            meta_ptr = self.ld_channels[-1].next_meta_ptr
-            prev_meta_ptr = self.ld_channels[-1].meta_ptr
-        else:
-            # First channel needs the previous pointer zero'd out
-            meta_ptr = self.HEADER_PTR
-            prev_meta_ptr = 0
+        self.__add_channels([log_channel])
 
-        # Channel specs
-        data_len = len(log_channel.messages)
+    def __make_ld_channel(self, log_channel, meta_ptr, prev_meta_ptr):
         data_type = np.float32 if log_channel.data_type is float else np.int32
+        channel_data = log_channel.sample_values(data_type)
+        data_len = len(channel_data)
         freq = max(1, int(round(log_channel.avg_frequency())))
         shift = 0
         multiplier = 1
@@ -92,37 +85,60 @@ class MotecLog(object):
             data_type, freq, shift, multiplier, scale, decimals, log_channel.name, "", \
             log_channel.units)
 
-        metadata_size = ld_channel.metadata_size()
-        self.ld_header.data_ptr += metadata_size
+        ld_channel._data = channel_data
+
+        return ld_channel
+
+    def __add_channels(self, log_channels):
+        log_channels = list(log_channels)
+        if not log_channels:
+            return
+
+        if self.ld_channels:
+            meta_ptr = self.ld_channels[-1].next_meta_ptr
+            if not meta_ptr:
+                meta_ptr = self.ld_channels[-1].meta_ptr + self.ld_channels[-1].metadata_size()
+            prev_meta_ptr = self.ld_channels[-1].meta_ptr
+        else:
+            meta_ptr = self.HEADER_PTR
+            prev_meta_ptr = 0
+
+        new_channels = []
+        total_metadata_size = 0
+        for log_channel in log_channels:
+            ld_channel = self.__make_ld_channel(log_channel, meta_ptr, prev_meta_ptr)
+            metadata_size = ld_channel.metadata_size()
+            ld_channel.next_meta_ptr = meta_ptr + metadata_size
+
+            new_channels.append(ld_channel)
+            total_metadata_size += metadata_size
+            prev_meta_ptr = meta_ptr
+            meta_ptr = ld_channel.next_meta_ptr
+
+        if self.ld_channels:
+            self.ld_channels[-1].next_meta_ptr = new_channels[0].meta_ptr
+
+        self.ld_header.data_ptr += total_metadata_size
         for existing_channel in self.ld_channels:
-            existing_channel.data_ptr += metadata_size
+            existing_channel.data_ptr += total_metadata_size
 
         if self.ld_channels:
             data_ptr = self.ld_channels[-1].data_ptr + self.ld_channels[-1]._data.nbytes
         else:
             data_ptr = self.ld_header.data_ptr
 
-        ld_channel.data_ptr = data_ptr
-        ld_channel.next_meta_ptr = meta_ptr + metadata_size
+        for ld_channel in new_channels:
+            ld_channel.data_ptr = data_ptr
+            data_ptr += ld_channel._data.nbytes
 
-        # Add in the channel data. Build the numpy array in one shot rather than
-        # growing it sample-by-sample (np.append in a loop is O(N^2)); count=
-        # lets numpy preallocate and convert dtypes in bulk.
-        ld_channel._data = np.fromiter(
-            (msg.value for msg in log_channel.messages),
-            dtype=data_type, count=data_len,
-        )
-
-        # Add the ld channel and advance the file pointers
-        self.ld_channels.append(ld_channel)
+        self.ld_channels.extend(new_channels)
 
     def add_all_channels(self, data_log):
         """ Adds all channels from a DataLog to the motec log.
 
         data_log: data_log.DataLog
         """
-        for channel_name, channel in data_log.channels.items():
-            self.add_channel(channel)
+        self.__add_channels(data_log.channels.values())
 
     def write(self, filename):
         """ Writes the motec log data to disc. """

@@ -1,6 +1,8 @@
 import cantools
 import csv
+import io
 import math
+import numpy as np
 import re
 
 class DataLog(object):
@@ -15,6 +17,10 @@ class DataLog(object):
     def add_channel(self, name, units, data_type, decimals, initial_message=None):
         msg = [] if not initial_message else [initial_message]
         self.channels[name] = Channel(name, units, data_type, decimals, msg)
+
+    def add_array_channel(self, name, units, data_type, decimals, timestamps, values):
+        self.channels[name] = Channel(name, units, data_type, decimals,
+                                      timestamps=timestamps, values=values)
 
     def start(self):
         """ Returns the earliest timestamp from all existing channels [s]. """
@@ -46,8 +52,19 @@ class DataLog(object):
         """
         start = self.start()
         end = self.end()
-        for channel_name in self.channels:
-            self.channels[channel_name].resample(start, end, frequency)
+        array_groups = {}
+        non_array_channels = []
+        for channel in self.channels.values():
+            if channel.has_array_data():
+                array_groups.setdefault(id(channel.timestamps), []).append(channel)
+            else:
+                non_array_channels.append(channel)
+
+        for channels in array_groups.values():
+            self.__resample_array_channels(channels, start, end, frequency)
+
+        for channel in non_array_channels:
+            channel.resample(start, end, frequency)
 
     def from_can_log(self, log_lines, can_db):
         """ Creates channels populated with messages from a candump file and can database.
@@ -99,56 +116,62 @@ class DataLog(object):
         if not log_lines:
             return
 
-        # Get the channel names, ignore the first column as it is assumed to be time
-        rows = csv.reader(log_lines)
-        try:
-            header = next(rows)
-        except StopIteration:
+        log_lines = self.__as_readable_stream(log_lines)
+        header_line = log_lines.readline()
+        if not header_line:
             return
+
+        header = next(csv.reader([header_line]))
         channel_headers = header[1:]
-
-        # We'll keep a map of names and column numbers for easy channel lookups when parsing rows
-        channel_dict = {}
-        for i, channel_header in enumerate(channel_headers):
+        channel_specs = []
+        for channel_header in channel_headers:
             name, units = self.__parse_channel_header(channel_header)
-            unique_name = self.__unique_channel_name(name)
-            self.add_channel(unique_name, units, float, 0)
-            channel_dict[unique_name] = i
+            unique_name = self.__unique_name(name, channel_specs)
+            channel_specs.append((unique_name, units))
 
-        # Go through each line grabbing all the channel values
-        for values in rows:
-            if not values:
+        try:
+            data_start = log_lines.tell()
+        except (AttributeError, OSError):
+            remaining = log_lines.read()
+            log_lines = io.StringIO(remaining)
+            data_start = 0
+
+        try:
+            data = np.loadtxt(log_lines, delimiter=",", dtype=np.float64, ndmin=2,
+                              comments=None)
+        except ValueError:
+            log_lines.seek(data_start)
+            self.__from_csv_log_compat(log_lines, channel_specs)
+            return
+
+        no_data_rows = data.size == 0
+        if no_data_rows:
+            timestamps = np.asarray([], dtype=np.float64)
+            data = np.empty((0, 1), dtype=np.float64)
+        elif data.ndim == 1:
+            data = data.reshape(1, -1)
+
+        log_lines.seek(data_start)
+        decimals, invalid_columns = self.__scan_csv_decimals(log_lines, len(channel_specs))
+
+        if data.shape[1] == 0:
+            timestamps = np.asarray([], dtype=np.float64)
+        else:
+            timestamps = np.asarray(data[:, 0], dtype=np.float64)
+
+        for column_index, (name, units) in enumerate(channel_specs):
+            if no_data_rows:
+                self.add_array_channel(name, units, float, decimals[column_index],
+                                       timestamps, np.asarray([], dtype=np.float64))
                 continue
 
-            # Timestamp is the first element
-            t = float(values[0])
+            if column_index in invalid_columns or column_index + 1 >= data.shape[1]:
+                print("WARNING: Found non numeric values for channel %s, removing channel" % \
+                    name)
+                continue
 
-            # Grab each remaining channel value. We keep a map of all the channel names and column
-            # numbers we are retrieving, so we will look at that to determine which columns to read.
-            # If we fail to read an entry in any column, we will delete that channel entirely.
-            invalid_channels = []
-            for name, i in channel_dict.items():
-                # We'll only parse numeric data
-                try:
-                    val_text = values[i + 1]
-                    val = float(val_text)
-                    # Cache the channel ref once per cell instead of re-looking up
-                    # self.channels[name] for the append and the decimals check.
-                    ch = self.channels[name]
-                    ch.messages.append(Message(t, val))
-
-                    val_text_split = val_text.split(".")
-                    decimals_present = 0 if len(val_text_split) == 1 else len(val_text_split[1])
-                    if decimals_present > ch.decimals:
-                        ch.decimals = decimals_present
-                except (IndexError, ValueError):
-                    print("WARNING: Found non numeric values for channel %s, removing channel" % \
-                        name)
-                    invalid_channels.append(name)
-
-            for name in invalid_channels:
-                del channel_dict[name]
-                del self.channels[name]
+            self.add_array_channel(name, units, float, decimals[column_index],
+                                   timestamps, data[:, column_index + 1])
 
     def from_accessport_log(self, log_lines):
         """ Creates channels populated with messages from a COBB Accessport CSV log file.
@@ -197,6 +220,134 @@ class DataLog(object):
 
         return name, units
 
+    @staticmethod
+    def __as_readable_stream(log_lines):
+        if hasattr(log_lines, "readline"):
+            return log_lines
+
+        return io.StringIO("".join(log_lines))
+
+    @staticmethod
+    def __unique_name(name, channel_specs):
+        existing_names = set(spec[0] for spec in channel_specs)
+        unique_name = name
+        suffix = 2
+        while unique_name in existing_names:
+            unique_name = "%s %d" % (name, suffix)
+            suffix += 1
+
+        return unique_name
+
+    @staticmethod
+    def __decimal_places(value_text):
+        value_text_split = value_text.split(".")
+        return 0 if len(value_text_split) == 1 else len(value_text_split[1])
+
+    def __scan_csv_decimals(self, log_lines, num_channels):
+        decimals = [0] * num_channels
+        invalid_columns = set()
+        rows = csv.reader(log_lines)
+
+        for values in rows:
+            if not values:
+                continue
+
+            for i in range(num_channels):
+                try:
+                    val_text = values[i + 1]
+                except IndexError:
+                    invalid_columns.add(i)
+                    continue
+
+                decimals_present = self.__decimal_places(val_text)
+                if decimals_present > decimals[i]:
+                    decimals[i] = decimals_present
+
+        return decimals, invalid_columns
+
+    def __from_csv_log_compat(self, log_lines, channel_specs):
+        rows = csv.reader(log_lines)
+        timestamps = []
+        channel_values = [[] for _ in channel_specs]
+        decimals = [0] * len(channel_specs)
+        active = [True] * len(channel_specs)
+
+        for values in rows:
+            if not values:
+                continue
+
+            t = float(values[0])
+            timestamps.append(t)
+
+            for i, (name, units) in enumerate(channel_specs):
+                if not active[i]:
+                    continue
+
+                try:
+                    val_text = values[i + 1]
+                    val = float(val_text)
+                    channel_values[i].append(val)
+
+                    decimals_present = self.__decimal_places(val_text)
+                    if decimals_present > decimals[i]:
+                        decimals[i] = decimals_present
+                except (IndexError, ValueError):
+                    print("WARNING: Found non numeric values for channel %s, removing channel" % \
+                        name)
+                    active[i] = False
+                    channel_values[i] = None
+
+        timestamps = np.asarray(timestamps, dtype=np.float64)
+        for i, (name, units) in enumerate(channel_specs):
+            if not active[i]:
+                continue
+
+            values = np.asarray(channel_values[i], dtype=np.float64)
+            self.add_array_channel(name, units, float, decimals[i], timestamps, values)
+
+    @staticmethod
+    def __resample_array_channels(channels, start_time, end_time, frequency):
+        if not channels or not channels[0].has_array_data():
+            return
+
+        timestamps = channels[0].timestamps
+        if len(timestamps) == 0:
+            for channel in channels:
+                channel.timestamps = np.asarray([], dtype=np.float64)
+                channel.values = np.asarray([], dtype=np.float32)
+                channel.messages = []
+                channel.frequency = frequency
+            return
+
+        num_msgs = math.floor(frequency * (end_time - start_time))
+        if num_msgs <= 0:
+            for channel in channels:
+                data_type = np.float32 if channel.data_type is float else np.int32
+                channel.timestamps = np.asarray([], dtype=np.float64)
+                channel.values = np.asarray([], dtype=data_type)
+                channel.messages = []
+                channel.frequency = frequency
+            return
+
+        dt_step = 1.0 / frequency
+        target_timestamps = start_time + np.arange(num_msgs, dtype=np.float64) * dt_step
+        boundaries = target_timestamps + 0.5 * dt_step
+        indexes = np.searchsorted(timestamps, boundaries, side="left") - 1
+        valid = indexes >= 0
+
+        for channel in channels:
+            source_values = channel.values
+            data_type = np.float32 if channel.data_type is float else np.int32
+            resampled_values = np.zeros(num_msgs, dtype=data_type)
+            if np.any(valid):
+                resampled_values[valid] = source_values[indexes[valid]].astype(data_type,
+                                                                                copy=False)
+
+            channel.timestamps = target_timestamps
+            channel.values = resampled_values
+            channel.messages = []
+            channel.frequency = frequency
+
     def __unique_channel_name(self, name):
         unique_name = name
         suffix = 2
@@ -214,7 +365,8 @@ class DataLog(object):
 
 class Channel(object):
     """ Represents a singe channel of data containing a time series of values."""
-    def __init__(self, name, units, data_type, decimals, messages=None):
+    def __init__(self, name, units, data_type, decimals, messages=None,
+                 timestamps=None, values=None):
         self.name = str(name)
         self.units = str(units)
         self.data_type = data_type
@@ -223,15 +375,41 @@ class Channel(object):
             self.messages = messages
         else:
             self.messages = []
+        self.timestamps = None if timestamps is None else np.asarray(timestamps, dtype=np.float64)
+        self.values = None if values is None else np.asarray(values)
+        self.frequency = None
+
+    def has_array_data(self):
+        return self.timestamps is not None and self.values is not None
+
+    def sample_count(self):
+        if self.has_array_data():
+            return len(self.values)
+
+        return len(self.messages)
+
+    def sample_values(self, dtype):
+        if self.has_array_data():
+            values = np.asarray(self.values, dtype=dtype)
+            if not values.flags.c_contiguous:
+                values = np.ascontiguousarray(values)
+            return values
+
+        return np.fromiter((msg.value for msg in self.messages), dtype=dtype,
+                           count=len(self.messages))
 
     def start(self):
-        if self.messages:
+        if self.has_array_data():
+            return float(self.timestamps[0]) if len(self.timestamps) else 0
+        elif self.messages:
             return self.messages[0].timestamp
         else:
             return 0
 
     def end(self):
-        if self.messages:
+        if self.has_array_data():
+            return float(self.timestamps[-1]) if len(self.timestamps) else 0
+        elif self.messages:
             return self.messages[-1].timestamp
         else:
             return 0
@@ -239,11 +417,15 @@ class Channel(object):
     def avg_frequency(self):
         """ Computes the average frequency from the samples based on the duration of the channel
         and the number of messages"""
-        if len(self.messages) >= 2:
+        if self.frequency is not None:
+            return self.frequency
+
+        num_samples = self.sample_count()
+        if num_samples >= 2:
             dt = self.end() - self.start()
             if dt <= 0:
                 return 0
-            return (len(self.messages) - 1) / dt
+            return num_samples / dt
         else:
             return 0
 
@@ -255,6 +437,10 @@ class Channel(object):
         the most recent value will be retained. If no existing message is present within the first
         new time interval, then the first message will be initialized at 0.
         """
+        if self.has_array_data():
+            DataLog._DataLog__resample_array_channels([self], start_time, end_time, frequency)
+            return
+
         if not self.messages:
             return
 
@@ -292,10 +478,11 @@ class Channel(object):
             t += dt_step
 
         self.messages = new_msgs
+        self.frequency = frequency
 
     def __str__(self):
         return "Channel: %s, Units: %s, Decimals: %d, Messages: %d, Frequency: %.2f Hz" % \
-        (self.name, self.units, self.decimals, len(self.messages), self.avg_frequency())
+        (self.name, self.units, self.decimals, self.sample_count(), self.avg_frequency())
 
 class Message(object):
     """ A single message in a time series of data. """
