@@ -319,7 +319,11 @@ class DataLog(object):
                 channel.frequency = frequency
             return
 
-        num_msgs = math.floor(frequency * (end_time - start_time))
+        # Include both endpoints when the requested cadence lands exactly on
+        # the final source timestamp.  The message-backed resampler follows
+        # the same contract; omitting the +1 here silently truncated replay
+        # inputs loaded through the faster array-backed CSV path.
+        num_msgs = math.floor(frequency * (end_time - start_time) + 1e-9) + 1
         if num_msgs <= 0:
             for channel in channels:
                 data_type = np.float32 if channel.data_type is float else np.int32
