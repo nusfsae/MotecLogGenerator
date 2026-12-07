@@ -1,4 +1,4 @@
 [submodule "ldparser"]
 	path = ldparser
-	url = https://github.com/jyjh/ldparser.git
+	url = https://github.com/nusfsae/ldparser.git
 	branch = main
